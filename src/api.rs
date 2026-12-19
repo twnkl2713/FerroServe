@@ -1,217 +1,137 @@
-use std::sync::Arc;
-
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::Json;
-use tokenizers::Tokenizer;
-
-use axum::response::sse::{Event, Sse};
-use futures::stream::Stream;
 use std::convert::Infallible;
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use futures::StreamExt;
+use std::sync::{Arc, Mutex};
 
-use crate::inference::ModelHandle;
+use async_stream::stream;
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::sse::{Event, KeepAlive, Sse},
+    routing::post,
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
-// EOS token used to stop generation when the model finishes its response
-pub const EOS_TOKEN: u32 = 151645;
+use crate::inference::InferenceEngine;
 
-#[derive(Clone)]
-pub struct AppState {
-    // shared model handle; the mutex prevents multiple requests from using it at once
-    pub model: Arc<tokio::sync::Mutex<ModelHandle>>,
+pub type AppState = Arc<Mutex<InferenceEngine>>;
 
-    // tokenizer can be shared directly since it does not need mutable access here
-    pub tokenizer: Arc<Tokenizer>,
-}
-
-// expected JSON fields sent by the client
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 pub struct GenerateRequest {
     pub prompt: String,
-
-    // use 50 as the default when max_new_tokens is not provided
-    #[serde(default = "default_max_new_tokens")]
-    pub max_new_tokens: usize,
+    pub max_new_tokens: Option<usize>,
 }
 
-// default generation length
-fn default_max_new_tokens() -> usize {
-    50
-}
-
-// JSON response returned after generation completes
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 pub struct GenerateResponse {
     pub text: String,
-    pub prompt_tokens: usize,
-    pub generated_tokens: usize,
-    pub elapsed_ms: u128,
 }
 
-// custom error type so the API can return meaningful HTTP status codes and messages
-pub struct ApiError {
-    status: StatusCode,
-    message: String,
+enum StreamMessage {
+    Token(String),
+    Done(String),
+    Error(String),
 }
 
-impl ApiError {
-    // use this when the client sends an invalid request
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: msg.into(),
-        }
-    }
+pub fn create_router(engine: InferenceEngine) -> Router {
+    let state = Arc::new(Mutex::new(engine));
 
-    // use this when something fails while processing a valid request
-    pub fn internal(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: msg.into(),
-        }
-    }
+    Router::new()
+        .route("/generate", post(generate_handler))
+        .route("/generate/stream", post(stream_handler))
+        .with_state(state)
 }
 
-// convert ApiError into an HTTP response with a JSON error body
-impl IntoResponse for ApiError {
-    fn into_response(self) -> axum::response::Response {
-        let body = serde_json::json!({ "error": self.message });
-        (self.status, Json(body)).into_response()
-    }
-}
-
-// wrap the user's input in the chat format expected by Qwen
-fn build_chat_prompt(user: &str) -> String {
-    format!(
-        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-        user
-    )
-}
-
-// handler for the text generation endpoint
-pub async fn generate(
+// Non-streaming generation with an independent model instance.
+async fn generate_handler(
     State(state): State<AppState>,
-    Json(req): Json<GenerateRequest>,
-) -> Result<Json<GenerateResponse>, ApiError> {
-    // reject requests that contain only whitespace or no prompt at all
-    if req.prompt.trim().is_empty() {
-        return Err(ApiError::bad_request("prompt must not be empty"));
-    }
+    Json(request): Json<GenerateRequest>,
+) -> Result<Json<GenerateResponse>, (StatusCode, String)> {
+    let prompt = request.prompt;
+    let max_tokens = request.max_new_tokens.unwrap_or(128);
 
-    // keep generation length within a reasonable limit
-    if req.max_new_tokens == 0 || req.max_new_tokens > 512 {
-        return Err(ApiError::bad_request("max_new_tokens must be in 1..=512"));
-    }
+    let result = tokio::task::spawn_blocking(move || {
+        // Lock only long enough to create an independent model fork.
+        let mut engine = {
+            let master = state
+                .lock()
+                .map_err(|_| "Inference engine lock poisoned".to_string())?;
 
-    // format the prompt and convert it into token IDs before passing it to the model
-    let templated = build_chat_prompt(&req.prompt);
-    let encoding = state
-        .tokenizer
-        .encode(templated.as_str(), true)
-        .map_err(|e| ApiError::internal(format!("tokenize: {e}")))?;
-    let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+            master.fork()
+        };
 
-    // start measuring time for this request
-    let start = std::time::Instant::now();
+        engine
+            .generate(&prompt, max_tokens)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    // acquire exclusive access to the model handle for inference
-    let mut handle = state.model.lock().await;
-
-    // run generation using the inference implementation
-    let generated = crate::inference::generate_blocking(
-        &mut handle,
-        &state.tokenizer,
-        &prompt_ids,
-        req.max_new_tokens,
-        EOS_TOKEN,
-    )
-    .map_err(|e| ApiError::internal(format!("generate: {e}")))?;
-
-    // release the model lock before decoding the generated tokens
-    drop(handle);
-
-    // measure the time taken by the request
-    let elapsed = start.elapsed();
-
-    // convert generated token IDs back into readable text
-    let text = state
-        .tokenizer
-        .decode(&generated, true)
-        .map_err(|e| ApiError::internal(format!("decode: {e}")))?;
-
-    // return the generated text along with basic usage and timing information
-    Ok(Json(GenerateResponse {
-        text,
-        prompt_tokens: prompt_ids.len(),
-        generated_tokens: generated.len(),
-        elapsed_ms: elapsed.as_millis(),
-    }))
+    Ok(Json(GenerateResponse { text: result }))
 }
 
-// handler for the streaming text generation endpoint
-pub async fn generate_stream(
+// Incremental SSE generation with an independent model instance.
+async fn stream_handler(
     State(state): State<AppState>,
-    Json(req): Json<GenerateRequest>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    // reject requests that contain only whitespace or no prompt at all
-    if req.prompt.trim().is_empty() {
-        return Err(ApiError::bad_request("prompt must not be empty"));
-    }
+    Json(request): Json<GenerateRequest>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamMessage>();
 
-    // keep generation length within a reasonable limit
-    if req.max_new_tokens == 0 || req.max_new_tokens > 512 {
-        return Err(ApiError::bad_request("max_new_tokens must be in 1..=512"));
-    }
+    let prompt = request.prompt;
+    let max_tokens = request.max_new_tokens.unwrap_or(128);
 
-    // format the prompt and convert it into token IDs before passing it to the model
-    let templated = build_chat_prompt(&req.prompt);
-    let encoding = state
-        .tokenizer
-        .encode(templated.as_str(), true)
-        .map_err(|e| ApiError::internal(format!("tokenize: {e}")))?;
-    let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut engine = match state.lock() {
+            Ok(master) => master.fork(),
+            Err(_) => {
+                let _ = tx.send(StreamMessage::Error(
+                    "Inference engine lock poisoned".to_string(),
+                ));
+                return;
+            }
+        };
 
-        // unbounded channel: the generation callback is synchronous and cannot await
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let result = engine.generate_with_callback(&prompt, max_tokens, |token_id, text| {
+            let payload = serde_json::json!({
+                "token_id": token_id,
+                "text": text
+            });
 
-    let model = state.model.clone();
-    let tokenizer = state.tokenizer.clone();
-    let max_new_tokens = req.max_new_tokens;
+            let _ = tx.send(StreamMessage::Token(payload.to_string()));
+        });
 
-    tokio::spawn(async move {
-        // acquire exclusive access to the model handle
-        let mut handle = model.lock().await;
-
-        // run generation, forwarding each text delta through the channel
-        let result = crate::inference::generate(
-            &mut handle,
-            &tokenizer,
-            &prompt_ids,
-            max_new_tokens,
-            EOS_TOKEN,
-            |_token, delta| {
-                // unbounded send is synchronous and never blocks the runtime
-                tx.send(delta.to_string())
-                    .map_err(|e| anyhow::anyhow!("stream send failed: {e}"))
-            },
-        );
-
-        // report generation errors as a final SSE event instead of an HTTP error
-        if let Err(e) = result {
-            let _ = tx.send(format!("{{\"error\":\"{e}\"}}"));
+        match result {
+            Ok(text) => {
+                let _ = tx.send(StreamMessage::Done(
+                    serde_json::json!({"text": text}).to_string(),
+                ));
+            }
+            Err(error) => {
+                let _ = tx.send(StreamMessage::Error(error.to_string()));
+            }
         }
-
-        // signal completion to the client
-        let _ = tx.send("[DONE]".to_string());
-        // dropping tx closes the stream, which ends the SSE response
     });
 
-    // convert the channel receiver into a stream of SSE events
-    let stream = UnboundedReceiverStream::new(rx).map(|delta| {
-        Ok(Event::default().data(delta))
-    });
+    let event_stream = stream! {
+        while let Some(message) = rx.recv().await {
+            let event = match message {
+                StreamMessage::Token(data) => {
+                    Event::default().event("token").data(data)
+                }
+                StreamMessage::Done(data) => {
+                    Event::default().event("done").data(data)
+                }
+                StreamMessage::Error(error) => {
+                    Event::default()
+                        .event("error")
+                        .data(serde_json::json!({"error": error}).to_string())
+                }
+            };
 
-    Ok(Sse::new(stream))
+            yield Ok::<Event, Infallible>(event);
+        }
+    };
+
+    Sse::new(event_stream).keep_alive(KeepAlive::default())
 }

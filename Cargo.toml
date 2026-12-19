@@ -1,19 +1,21 @@
+
 [package]
 name = "ferroserve"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+axum = { version = "0.7", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+candle-core = "=0.11.1"
+candle-nn = "=0.11.1"
+candle-transformers = "=0.11.1"
+tokenizers = "0.19"
 anyhow = "1"
-candle-core = "0.8"
-candle-nn = "0.8"
-candle-transformers = "0.8"
-tokenizers = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-axum = "0.7"
-tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-futures = "0.3"
-tracing = "0.1"
-tracing-subscriber = "0.3"
+futures-util = "0.3"
+async-stream = "0.3"
+half = "2.5"
+[patch.crates-io]
+candle-transformers = { path = "vendor/candle-transformers" }
