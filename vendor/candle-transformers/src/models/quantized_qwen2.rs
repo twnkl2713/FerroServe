@@ -55,7 +55,7 @@ struct LayerWeights {
     cos: Tensor,
     sin: Tensor,
     neg_inf: Tensor,
-    kv_cache: Option<(Tensor, Tensor)>,
+    kv_cache: HashMap<u64, (Tensor, Tensor)>,
     span_attn: tracing::Span,
     span_rot: tracing::Span,
     span_mlp: tracing::Span,
@@ -75,15 +75,22 @@ impl LayerWeights {
         let sin = self.sin.narrow(0, index_pos, seq_len)?;
         candle_nn::rotary_emb::rope(&x.contiguous()?, &cos, &sin)
     }
-
+    
     fn forward_attn(
         &mut self,
         x: &Tensor,
         mask: Option<&Tensor>,
         index_pos: usize,
+        seq_ids: &[u64],
     ) -> Result<Tensor> {
         let _enter = self.span_attn.enter();
         let (b_sz, seq_len, n_embd) = x.dims3()?;
+
+        if seq_ids.len() != b_sz {
+            candle::bail!(
+                "Number of sequence IDs must match batch size"
+            );
+        }
 
         let q = self.attention_wq.forward(x)?;
         let k = self.attention_wk.forward(x)?;
@@ -97,40 +104,68 @@ impl LayerWeights {
             .reshape((b_sz, seq_len, self.n_head, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
+
         let k = k
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
+
         let v = v
             .reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
 
-        // let (q, k) = self
-        //     .rotary_embedding
-        //     .apply_rotary_emb_qkv(&q, &k, index_pos)?;
         let q = self.apply_rotary_emb(&q, index_pos)?;
         let k = self.apply_rotary_emb(&k, index_pos)?;
 
-        let (k, v) = match &self.kv_cache {
-            None => (k, v),
-            Some((k_cache, v_cache)) => {
-                if index_pos == 0 {
-                    (k, v)
-                } else {
-                    let k = Tensor::cat(&[k_cache, &k], 2)?;
-                    let v = Tensor::cat(&[v_cache, &v], 2)?;
-                    (k, v)
-                }
-            }
-        };
-        self.kv_cache = Some((k.clone(), v.clone()));
+        // Maintain an independent KV cache for every request.
+        let mut cached_keys = Vec::with_capacity(b_sz);
+        let mut cached_values = Vec::with_capacity(b_sz);
 
-        // Support for MQA, useful for 70B models and mistral.
+        for (row, &seq_id) in seq_ids.iter().enumerate() {
+            let k_row = k.narrow(0, row, 1)?;
+            let v_row = v.narrow(0, row, 1)?;
+
+            let (updated_k, updated_v) = match self.kv_cache.get(&seq_id) {
+                None => (k_row, v_row),
+
+                Some((k_cache, v_cache)) => {
+                    if index_pos == 0 {
+                        (k_row, v_row)
+                    } else {
+                        let updated_k = Tensor::cat(
+                            &[k_cache, &k_row],
+                            2,
+                        )?;
+
+                        let updated_v = Tensor::cat(
+                            &[v_cache, &v_row],
+                            2,
+                        )?;
+
+                        (updated_k, updated_v)
+                    }
+                }
+            };
+
+            self.kv_cache.insert(
+                seq_id,
+                (updated_k.clone(), updated_v.clone()),
+            );
+
+            cached_keys.push(updated_k);
+            cached_values.push(updated_v);
+        }
+
+        // Reassemble individual request caches into batched tensors.
+        let k = Tensor::cat(&cached_keys, 0)?;
+        let v = Tensor::cat(&cached_values, 0)?;
+
         let k = repeat_kv(k, self.n_head / self.n_kv_head)?;
         let v = repeat_kv(v, self.n_head / self.n_kv_head)?;
 
         let att = (q.matmul(&k.t()?)? / (self.head_dim as f64).sqrt())?;
+
         let att = match mask {
             None => att,
             Some(mask) => {
@@ -138,13 +173,19 @@ impl LayerWeights {
                 masked_fill(&att, &mask, &self.neg_inf)?
             }
         };
+
         let att = candle_nn::ops::softmax_last_dim(&att)?;
-        // Convert to contiguous as matmul doesn't support strided vs for now.
         let y = att.matmul(&v.contiguous()?)?;
-        let y = y.transpose(1, 2)?.reshape(&[b_sz, seq_len, n_embd])?;
+
+        let y = y
+            .transpose(1, 2)?
+            .reshape(&[b_sz, seq_len, n_embd])?;
+
         let y = self.attention_wo.forward(&y)?;
+
         Ok(y)
     }
+
 }
 
 #[derive(Debug, Clone)]
@@ -273,7 +314,7 @@ impl ModelWeights {
                 n_kv_head: head_count_kv,
                 head_dim,
                 neg_inf: neg_inf.clone(),
-                kv_cache: None,
+                kv_cache: HashMap::new(),
                 span_attn,
                 span_rot,
                 span_mlp,
@@ -305,44 +346,73 @@ impl ModelWeights {
         }
     }
 
-    /// Clear the KV cache across all layers.
-    ///
-    /// Call this between independent conversations to free cached attention
-    /// state without recreating the model.
     pub fn clear_kv_cache(&mut self) {
         for layer in self.layers.iter_mut() {
-            layer.kv_cache = None;
+            layer.kv_cache.clear();
         }
     }
 
-    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
-        let (_b_sz, seq_len) = x.dims2()?;
+    pub fn clear_request_kv_cache(&mut self, seq_id: u64) {
+        for layer in self.layers.iter_mut() {
+            layer.kv_cache.remove(&seq_id);
+        }
+    }
+    
+    pub fn forward(
+        &mut self,
+        x: &Tensor,
+        index_pos: usize,
+        seq_ids: &[u64],
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len) = x.dims2()?;
+
+        if seq_ids.len() != b_sz {
+            candle::bail!(
+                "Number of sequence IDs must match batch size"
+            );
+        }
+
         let mask = if seq_len == 1 {
             None
         } else {
             Some(self.mask(seq_len, index_pos, x.device())?)
         };
+
         let _enter = self.span.enter();
         let mut layer_in = self.tok_embeddings.forward(x)?;
+
         for layer in self.layers.iter_mut() {
             let x = layer_in;
             let residual = &x;
+
             let x = layer.attention_norm.forward(&x)?;
-            let attn = layer.forward_attn(&x, mask.as_ref(), index_pos)?;
+
+            let attn = layer.forward_attn(
+                &x,
+                mask.as_ref(),
+                index_pos,
+                seq_ids,
+            )?;
+
             let x = (attn + residual)?;
 
             // MLP
             let _enter = layer.span_mlp.enter();
             let residual = &x;
+
             let x = layer.ffn_norm.forward(&x)?;
             let x = layer.mlp.forward(&x)?;
             let x = (x + residual)?;
-            layer_in = x
+
+            layer_in = x;
         }
+
         let x = self.norm.forward(&layer_in)?;
         let x = x.i((.., seq_len - 1, ..))?;
         let x = x.contiguous()?;
+
         let _enter = self.span_output.enter();
+
         self.output.forward(&x)
     }
 }
