@@ -11,6 +11,17 @@ use std::fs::File;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+/// Maintains the generation progress of one active request.
+#[derive(Debug, Clone)]
+pub struct GenerationState {
+    pub seq_id: u64,
+    pub prompt_tokens: Vec<u32>,
+    pub generated_tokens: Vec<u32>,
+    pub max_new_tokens: usize,
+
+    pub next_token: Option<u32>,
+    pub finished: bool,
+}
 /// Owns the model and tokenizer for inference.
 pub struct InferenceEngine {
     model: ModelWeights,
@@ -87,6 +98,21 @@ impl InferenceEngine {
         Ok(batch_requests)
     }
 
+    /// Tokenize a prompt for the inference worker.
+    pub fn encode_prompt_tokens(&self, prompt: &str) -> Result<Vec<u32>> {
+        encode_prompt(&self.tokenizer, prompt)
+    }
+
+    /// Decode generated token IDs into text.
+    pub fn decode_token_ids(&self, tokens: &[u32]) -> Result<String> {
+        decode_tokens(&self.tokenizer, tokens)
+    }
+
+    /// Release the KV cache belonging to one request.
+    pub fn clear_request_cache(&mut self, seq_id: u64) {
+        self.model.clear_request_kv_cache(seq_id);
+    }
+
     /// Generate responses for a batch using one shared token limit.
     pub fn generate_batch(
         &mut self,
@@ -123,7 +149,157 @@ impl InferenceEngine {
             .map(|tokens| decode_tokens(&self.tokenizer, tokens))
             .collect()
     }
-    
+
+    /// Process the prompts of a batch and initialize their generation states.
+    pub fn prefill_batch(
+        &mut self,
+        token_rows: &[Vec<u32>],
+        token_limits: &[usize],
+        seq_ids: &[u64],
+    ) -> Result<Vec<GenerationState>> {
+        let batch_size = token_rows.len();
+
+        anyhow::ensure!(batch_size > 0, "Batch cannot be empty");
+        anyhow::ensure!(
+            batch_size == token_limits.len() && batch_size == seq_ids.len(),
+            "Batch inputs must have matching lengths"
+        );
+
+        let prompt_len = token_rows[0].len();
+
+        anyhow::ensure!(prompt_len > 0, "Prompt cannot be empty");
+        anyhow::ensure!(
+            token_rows.iter().all(|row| row.len() == prompt_len),
+            "All prompts must have equal lengths"
+        );
+
+        for &limit in token_limits {
+            validate_generation_params(limit, 0.0, 1.0)?;
+        }
+
+        // Start with clean KV caches for these requests.
+        for &seq_id in seq_ids {
+            self.model.clear_request_kv_cache(seq_id);
+        }
+
+        // Flatten the prompts into one tensor.
+        let flat_tokens: Vec<u32> = token_rows
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+
+        let input = Tensor::new(flat_tokens.as_slice(), &self.device)?
+            .reshape((batch_size, prompt_len))?;
+
+        // Process all prompts in one model forward pass.
+        let logits = self.model.forward(&input, 0, seq_ids)?;
+
+        // Create an independent generation state for every request.
+        let mut states = Vec::with_capacity(batch_size);
+
+        for row in 0..batch_size {
+            let row_logits = logits.narrow(0, row, 1)?.squeeze(0)?;
+
+            let token = row_logits
+                .argmax(0)?
+                .to_scalar::<u32>()?;
+
+            let finished = Some(token) == self.eos_token_id;
+
+            states.push(GenerationState {
+                seq_id: seq_ids[row],
+                prompt_tokens: token_rows[row].clone(),
+                generated_tokens: Vec::new(),
+                max_new_tokens: token_limits[row],
+                next_token: if finished { None } else { Some(token) },
+                finished,
+            });
+        }
+
+        Ok(states)
+    }
+
+    /// Generate exactly one token for each active request.
+    pub fn decode_batch_step(
+        &mut self,
+        states: &mut [GenerationState],
+    ) -> Result<()> {
+        let mut active_indices = Vec::new();
+        let mut active_tokens = Vec::new();
+        let mut active_seq_ids = Vec::new();
+        let mut decode_position = None;
+
+        for (index, state) in states.iter_mut().enumerate() {
+            if state.finished {
+                continue;
+            }
+
+            let Some(token) = state.next_token.take() else {
+                state.finished = true;
+                continue;
+            };
+
+            // EOS ends generation and is not included in the output.
+            if Some(token) == self.eos_token_id {
+                state.finished = true;
+                continue;
+            }
+
+            state.generated_tokens.push(token);
+
+            // Stop when this request reaches its token limit.
+            if state.generated_tokens.len() >= state.max_new_tokens {
+                state.finished = true;
+                continue;
+            }
+
+            let position =
+                state.prompt_tokens.len() + state.generated_tokens.len() - 1;
+
+            // All requests in this decode batch must share a position.
+            if let Some(expected) = decode_position {
+                anyhow::ensure!(
+                    position == expected,
+                    "Decode batch contains requests at different positions"
+                );
+            } else {
+                decode_position = Some(position);
+            }
+
+            active_indices.push(index);
+            active_tokens.push(token);
+            active_seq_ids.push(state.seq_id);
+        }
+
+        if active_indices.is_empty() {
+            return Ok(());
+        }
+
+        let input = Tensor::new(
+            active_tokens.as_slice(),
+            &self.device,
+        )?
+        .reshape((active_indices.len(), 1))?;
+
+        let logits = self.model.forward(
+            &input,
+            decode_position.unwrap(),
+            &active_seq_ids,
+        )?;
+
+        for (row, &state_index) in active_indices.iter().enumerate() {
+            let row_logits = logits.narrow(0, row, 1)?.squeeze(0)?;
+
+            let token = row_logits
+                .argmax(0)?
+                .to_scalar::<u32>()?;
+
+            states[state_index].next_token = Some(token);
+        }
+
+        Ok(())
+    }
+
     fn generate_batch_token_ids(
         &mut self,
         token_rows: &[Vec<u32>],
@@ -565,14 +741,12 @@ impl InferenceEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn model_paths() -> (&'static str, &'static str) {
         (
             "models/Qwen2-0.5B-Instruct-GGUF/Qwen2-0.5B-Instruct-Q4_K_M.gguf",
             "models/Qwen2-0.5B-Instruct/tokenizer.json",
         )
     }
-
     #[test]
     #[ignore = "requires model files on disk"]
     fn batch_matches_single_token_ids() {
@@ -624,41 +798,44 @@ mod tests {
         let engine =
             InferenceEngine::new(model_path, tokenizer_path).unwrap();
 
+                
         let candidates = [
             "Explain neural networks in simple terms.",
             "Describe how databases store information.",
-            "Explain cloud computing in simple terms.",
-            "Describe how operating systems work.",
-            "Explain the concept of machine learning.",
-            "Describe how computer networks communicate.",
+            "What is cloud computing?",
+            "Explain computer networking.",
+            "Describe operating systems.",
+            "What is machine learning?",
         ];
 
-        // Find two different prompts with equal token lengths.
-        let mut seen: BTreeMap<usize, (String, Vec<u32>)> = BTreeMap::new();
+        let mut matching_prompts = None;
 
-        let mut selected = None;
+        'outer: for i in 0..candidates.len() {
+            let tokens_a =
+                encode_prompt(&engine.tokenizer, candidates[i]).unwrap();
 
-        for prompt in candidates {
-            let tokens = encode_prompt(&engine.tokenizer, prompt).unwrap();
+            for j in (i + 1)..candidates.len() {
+                let tokens_b =
+                    encode_prompt(&engine.tokenizer, candidates[j]).unwrap();
 
-            if let Some((first_prompt, first_tokens)) = seen.get(&tokens.len()) {
-                selected = Some((
-                    first_prompt.clone(),
-                    first_tokens.clone(),
-                    prompt.to_string(),
-                    tokens,
-                ));
-                break;
+                if tokens_a.len() == tokens_b.len() {
+                    matching_prompts = Some((
+                        candidates[i],
+                        candidates[j],
+                        tokens_a,
+                        tokens_b,
+                    ));
+                    break 'outer;
+                }
             }
-
-            seen.insert(
-                tokens.len(),
-                (prompt.to_string(), tokens),
-            );
         }
 
-        let (prompt_a, _, prompt_b, _) =
-            selected.expect("Could not find two equal-length prompts");
+        let (prompt_a, prompt_b, tokens_a, tokens_b) =
+            matching_prompts.expect("No equal-length prompt pair found");
+
+        println!("Prompt A: {prompt_a}");
+        println!("Prompt B: {prompt_b}");
+        println!("Both prompt lengths: {}", tokens_a.len());
 
         let mut single_engine = engine.fork();
 
@@ -674,7 +851,7 @@ mod tests {
 
         let batch = batch_engine
             .generate_tokens_batch(
-                &[prompt_a, prompt_b],
+                &[prompt_a.to_string(), prompt_b.to_string()],
                 10,
             )
             .unwrap();
@@ -684,4 +861,242 @@ mod tests {
 
         println!("Different-prompt batch correctness passed!");
     }
+
+    #[test]
+    #[ignore = "requires model files on disk"]
+    fn stepwise_batch_matches_single_generation() {
+        let (model_path, tokenizer_path) = model_paths();
+
+        let engine =
+            InferenceEngine::new(model_path, tokenizer_path).unwrap();
+
+        let prompt = "Explain neural networks in simple terms.";
+        let max_new_tokens = 10;
+
+        // Generate using the existing single-request implementation.
+        let mut single_engine = engine.fork();
+
+        let expected = single_engine
+            .generate_tokens_single(prompt, max_new_tokens)
+            .unwrap();
+
+        // Generate using the new step-wise implementation.
+        let mut batch_engine = engine.fork();
+
+        let prompt_tokens =
+            encode_prompt(&batch_engine.tokenizer, prompt).unwrap();
+
+        let mut states = batch_engine
+            .prefill_batch(
+                &[prompt_tokens],
+                &[max_new_tokens],
+                &[100],
+            )
+            .unwrap();
+
+        // Execute one decode step at a time.
+        while states.iter().any(|state| !state.finished) {
+            batch_engine.decode_batch_step(&mut states).unwrap();
+        }
+
+        let actual = &states[0].generated_tokens;
+
+        assert_eq!(
+            &expected,
+            actual,
+            "Step-wise generation differs from single-request generation"
+        );
+
+        // Release the test request's KV cache.
+        batch_engine.model.clear_request_kv_cache(100);
+
+        println!("Step-wise batch correctness passed!");
+    }
+
+    #[test]
+    #[ignore = "requires model files on disk"]
+    fn stepwise_multiple_requests_match_single_generation() {
+        let (model_path, tokenizer_path) = model_paths();
+
+        let engine =
+            InferenceEngine::new(model_path, tokenizer_path).unwrap();
+
+        let candidates = [
+            "Explain neural networks in simple terms.",
+            "Describe how databases store information.",
+            "What is cloud computing?",
+            "Explain computer networking.",
+            "Describe operating systems.",
+            "What is machine learning?",
+        ];
+
+        let mut matching_prompts = None;
+
+        'outer: for i in 0..candidates.len() {
+            let tokens_a =
+                encode_prompt(&engine.tokenizer, candidates[i]).unwrap();
+
+            for j in (i + 1)..candidates.len() {
+                let tokens_b =
+                    encode_prompt(&engine.tokenizer, candidates[j]).unwrap();
+
+                if tokens_a.len() == tokens_b.len() {
+                    matching_prompts = Some((
+                        candidates[i],
+                        candidates[j],
+                        tokens_a,
+                        tokens_b,
+                    ));
+                    break 'outer;
+                }
+            }
+        }
+
+        let (prompt_a, prompt_b, tokens_a, tokens_b) =
+            matching_prompts.expect("No equal-length prompt pair found");
+
+        println!("Prompt A: {prompt_a}");
+        println!("Prompt B: {prompt_b}");
+
+        let mut single_engine = engine.fork();
+
+        let expected_a = single_engine
+            .generate_tokens_single(prompt_a, 10)
+            .unwrap();
+
+        let expected_b = single_engine
+            .generate_tokens_single(prompt_b, 10)
+            .unwrap();
+
+        let mut batch_engine = engine.fork();
+
+        let mut states = batch_engine
+            .prefill_batch(
+                &[tokens_a, tokens_b],
+                &[10, 10],
+                &[101, 102],
+            )
+            .unwrap();
+
+        while states.iter().any(|state| !state.finished) {
+            batch_engine.decode_batch_step(&mut states).unwrap();
+        }
+        println!("\nRequest A:");
+        println!("Independent: {:?}", expected_a);
+        println!("Batched:     {:?}", states[0].generated_tokens);
+        println!("\nRequest B:");
+        println!("Independent: {:?}", expected_b);
+        println!("Batched:     {:?}", states[1].generated_tokens);
+        assert_eq!(
+            expected_a,
+            states[0].generated_tokens,
+            "Request A diverged"
+        );
+        assert_eq!(
+            expected_b,
+            states[1].generated_tokens,
+            "Request B diverged"
+        );
+        batch_engine.model.clear_request_kv_cache(101);
+        batch_engine.model.clear_request_kv_cache(102);
+        println!("Multi-request step-wise correctness passed!");
+    }
+
+    #[test]
+    #[ignore = "requires model files on disk"]
+    fn different_prompts_batch_match_independent_inference() {
+        let (model_path, tokenizer_path) = model_paths();
+
+        let engine =
+            InferenceEngine::new(model_path, tokenizer_path).unwrap();
+
+        // Different candidate prompts.
+        let candidates = [
+            "Explain neural networks in simple terms.",
+            "Describe how databases store information.",
+            "What is cloud computing?",
+            "Explain the basics of computer networking.",
+            "Describe how an operating system works.",
+        ];
+
+        // Tokenize candidates and find two different prompts
+        // having the same token length.
+        let mut matching_prompts = None;
+
+        'outer: for i in 0..candidates.len() {
+            let tokens_a =
+                encode_prompt(&engine.tokenizer, candidates[i]).unwrap();
+
+            for j in (i + 1)..candidates.len() {
+                let tokens_b =
+                    encode_prompt(&engine.tokenizer, candidates[j]).unwrap();
+
+                if tokens_a.len() == tokens_b.len() {
+                    matching_prompts = Some((
+                        candidates[i],
+                        candidates[j],
+                        tokens_a,
+                        tokens_b,
+                    ));
+                    break 'outer;
+                }
+            }
+        }
+
+        let (prompt_a, prompt_b, tokens_a, tokens_b) =
+            matching_prompts.expect("No equal-length prompt pair found");
+
+        assert_ne!(prompt_a, prompt_b);
+
+        println!("Prompt A: {prompt_a}");
+        println!("Prompt B: {prompt_b}");
+        println!("Prompt token length: {}", tokens_a.len());
+
+        // Run each prompt independently using separate engines.
+        let mut engine_a = engine.fork();
+        let mut engine_b = engine.fork();
+
+        let expected_a = engine_a
+            .generate_tokens_single(prompt_a, 10)
+            .unwrap();
+
+        let expected_b = engine_b
+            .generate_tokens_single(prompt_b, 10)
+            .unwrap();
+
+        // Now process both prompts together.
+        let mut batch_engine = engine.fork();
+
+        let mut states = batch_engine
+            .prefill_batch(
+                &[tokens_a, tokens_b],
+                &[10, 10],
+                &[101, 102],
+            )
+            .unwrap();
+
+        // Continue decoding until both requests finish.
+        while states.iter().any(|state| !state.finished) {
+            batch_engine.decode_batch_step(&mut states).unwrap();
+        }
+
+        let actual_a = &states[0].generated_tokens;
+        let actual_b = &states[1].generated_tokens;
+
+        println!("Independent A: {expected_a:?}");
+        println!("Batched A:     {actual_a:?}");
+
+        println!("Independent B: {expected_b:?}");
+        println!("Batched B:     {actual_b:?}");
+
+        assert_eq!(&expected_a, actual_a);
+        assert_eq!(&expected_b, actual_b);
+
+        // Clean up the two independent KV caches.
+        batch_engine.model.clear_request_kv_cache(101);
+        batch_engine.model.clear_request_kv_cache(102);
+
+        println!("Different-prompt batch correctness passed!");
+    }
+
 }

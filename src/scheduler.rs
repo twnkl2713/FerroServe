@@ -1,5 +1,8 @@
+
 use anyhow::{ensure, Result};
 use std::collections::{HashMap, VecDeque};
+
+use crate::inference::GenerationState;
 
 /// Lifecycle state of a generation request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,19 +22,17 @@ pub struct GenerationRequest {
     pub max_new_tokens: usize,
 }
 
-/// Manages waiting and active generation requests.
-///
-/// Note: This scheduler manages request admission and lifecycle.
-/// It does not perform model batching or inference itself.
+/// Manages request admission, lifecycle, and inference state.
 pub struct Scheduler {
     waiting_queue: VecDeque<GenerationRequest>,
     active_requests: HashMap<u64, GenerationRequest>,
 
-    // Terminal request statuses retained for a bounded period.
+    // Stores the inference state of every active request.
+    active_states: HashMap<u64, GenerationState>,
+
     completed_requests: HashMap<u64, RequestStatus>,
     history_order: VecDeque<u64>,
     max_history: usize,
-
     max_batch_size: usize,
     next_request_id: u64,
 }
@@ -43,7 +44,10 @@ impl Scheduler {
     }
 
     /// Create a scheduler with a configurable terminal history limit.
-    pub fn new_with_history(max_batch_size: usize, max_history: usize) -> Result<Self> {
+    pub fn new_with_history(
+        max_batch_size: usize,
+        max_history: usize,
+    ) -> Result<Self> {
         ensure!(
             max_batch_size > 0,
             "Maximum batch size must be greater than zero"
@@ -52,6 +56,7 @@ impl Scheduler {
         Ok(Self {
             waiting_queue: VecDeque::new(),
             active_requests: HashMap::new(),
+            active_states: HashMap::new(),
             completed_requests: HashMap::new(),
             history_order: VecDeque::new(),
             max_history,
@@ -61,7 +66,11 @@ impl Scheduler {
     }
 
     /// Submit a new generation request.
-    pub fn enqueue(&mut self, prompt: String, max_new_tokens: usize) -> Result<u64> {
+    pub fn enqueue(
+        &mut self,
+        prompt: String,
+        max_new_tokens: usize,
+    ) -> Result<u64> {
         ensure!(!prompt.trim().is_empty(), "Prompt cannot be empty");
 
         ensure!(
@@ -85,9 +94,7 @@ impl Scheduler {
         Ok(id)
     }
 
-    /// Admit waiting requests until the active capacity is reached.
-    ///
-    /// Requests are admitted in FIFO order.
+    /// Admit waiting requests until active capacity is reached.
     pub fn admit_waiting(&mut self) -> Vec<GenerationRequest> {
         let available_slots = self
             .max_batch_size
@@ -100,7 +107,8 @@ impl Scheduler {
                 break;
             };
 
-            self.active_requests.insert(request.id, request.clone());
+            self.active_requests
+                .insert(request.id, request.clone());
 
             admitted.push(request);
         }
@@ -108,10 +116,64 @@ impl Scheduler {
         admitted
     }
 
+    /// Register the inference state of an admitted request.
+    pub fn add_active_state(
+        &mut self,
+        state: GenerationState,
+    ) -> Result<()> {
+        let id = state.seq_id;
+
+        ensure!(
+            self.active_requests.contains_key(&id),
+            "Cannot add inference state for a request that is not active"
+        );
+
+        ensure!(
+            !self.active_states.contains_key(&id),
+            "Inference state already exists for this request"
+        );
+
+        self.active_states.insert(id, state);
+
+        Ok(())
+    }
+
+    /// Retrieve the inference state of one active request.
+    pub fn get_active_state(
+        &self,
+        id: u64,
+    ) -> Option<&GenerationState> {
+        self.active_states.get(&id)
+    }
+
+    /// Retrieve mutable inference state for one active request.
+    pub fn get_active_state_mut(
+        &mut self,
+        id: u64,
+    ) -> Option<&mut GenerationState> {
+        self.active_states.get_mut(&id)
+    }
+
+    /// Access all active inference states.
+    pub fn active_states(
+        &self,
+    ) -> &HashMap<u64, GenerationState> {
+        &self.active_states
+    }
+
+    /// Remove an inference state without completing the request.
+    pub fn remove_active_state(
+        &mut self,
+        id: u64,
+    ) -> Option<GenerationState> {
+        self.active_states.remove(&id)
+    }
+
     /// Mark an active request as completed.
     pub fn complete(&mut self, id: u64) -> Option<GenerationRequest> {
         let request = self.active_requests.remove(&id)?;
 
+        self.active_states.remove(&id);
         self.record_terminal_status(id, RequestStatus::Completed);
 
         Some(request)
@@ -121,18 +183,17 @@ impl Scheduler {
     pub fn fail(&mut self, id: u64) -> Option<GenerationRequest> {
         let request = self.active_requests.remove(&id)?;
 
+        self.active_states.remove(&id);
         self.record_terminal_status(id, RequestStatus::Failed);
 
         Some(request)
     }
 
     /// Cancel a waiting or active request.
-    ///
-    /// This updates scheduler state only. It does not yet interrupt
-    /// an inference operation already running in another task.
     pub fn cancel(&mut self, id: u64) -> Option<GenerationRequest> {
-        // First check the waiting queue.
-        if let Some(position) = self.waiting_queue.iter().position(|r| r.id == id) {
+        if let Some(position) =
+            self.waiting_queue.iter().position(|r| r.id == id)
+        {
             let request = self.waiting_queue.remove(position)?;
 
             self.record_terminal_status(id, RequestStatus::Cancelled);
@@ -140,16 +201,20 @@ impl Scheduler {
             return Some(request);
         }
 
-        // Otherwise, check active requests.
         let request = self.active_requests.remove(&id)?;
 
+        self.active_states.remove(&id);
         self.record_terminal_status(id, RequestStatus::Cancelled);
 
         Some(request)
     }
 
     /// Record a terminal status and enforce the history limit.
-    fn record_terminal_status(&mut self, id: u64, status: RequestStatus) {
+    fn record_terminal_status(
+        &mut self,
+        id: u64,
+        status: RequestStatus,
+    ) {
         self.completed_requests.insert(id, status);
         self.history_order.push_back(id);
 
@@ -174,7 +239,10 @@ impl Scheduler {
     }
 
     /// Retrieve an active request by ID.
-    pub fn get_active_request(&self, id: u64) -> Option<&GenerationRequest> {
+    pub fn get_active_request(
+        &self,
+        id: u64,
+    ) -> Option<&GenerationRequest> {
         self.active_requests.get(&id)
     }
 
@@ -195,7 +263,8 @@ impl Scheduler {
     }
 
     pub fn has_pending_work(&self) -> bool {
-        !self.waiting_queue.is_empty() || !self.active_requests.is_empty()
+        !self.waiting_queue.is_empty()
+            || !self.active_requests.is_empty()
     }
 }
 
@@ -222,7 +291,6 @@ mod tests {
         let mut scheduler = Scheduler::new(2).unwrap();
 
         let first = scheduler.enqueue("First".to_string(), 20).unwrap();
-
         let second = scheduler.enqueue("Second".to_string(), 30).unwrap();
 
         assert_ne!(first, second);
@@ -252,12 +320,11 @@ mod tests {
         let mut scheduler = Scheduler::new(2).unwrap();
 
         let first = scheduler.enqueue("First".to_string(), 20).unwrap();
-        let second = scheduler.enqueue("Second".to_string(), 20).unwrap();
+        scheduler.enqueue("Second".to_string(), 20).unwrap();
         let third = scheduler.enqueue("Third".to_string(), 20).unwrap();
 
         scheduler.admit_waiting();
-
-        assert!(scheduler.complete(first).is_some());
+        scheduler.complete(first);
 
         let admitted = scheduler.admit_waiting();
 
@@ -290,7 +357,6 @@ mod tests {
         let id = scheduler.enqueue("Hello".to_string(), 20).unwrap();
 
         scheduler.admit_waiting();
-
         assert!(scheduler.fail(id).is_some());
 
         assert_eq!(scheduler.status(id), Some(RequestStatus::Failed));
@@ -305,7 +371,6 @@ mod tests {
         let second = scheduler.enqueue("Second".to_string(), 20).unwrap();
 
         scheduler.admit_waiting();
-
         assert!(scheduler.cancel(second).is_some());
 
         assert_eq!(scheduler.status(second), Some(RequestStatus::Cancelled));
@@ -319,7 +384,6 @@ mod tests {
         let id = scheduler.enqueue("Hello".to_string(), 20).unwrap();
 
         scheduler.admit_waiting();
-
         assert!(scheduler.cancel(id).is_some());
 
         assert_eq!(scheduler.status(id), Some(RequestStatus::Cancelled));
@@ -334,22 +398,16 @@ mod tests {
         let second = scheduler.enqueue("Second".to_string(), 10).unwrap();
         let third = scheduler.enqueue("Third".to_string(), 10).unwrap();
 
-        // Initially admit the first two requests.
         scheduler.admit_waiting();
-
-        // Complete the first request, freeing one slot.
         scheduler.complete(first);
 
-        // Admit the third request.
         let admitted = scheduler.admit_waiting();
         assert_eq!(admitted.len(), 1);
         assert_eq!(admitted[0].id, third);
 
-        // Complete the remaining active requests.
         scheduler.complete(second);
         scheduler.complete(third);
 
-        // History limit is 2, so the oldest entry is evicted.
         assert_eq!(scheduler.status(first), None);
         assert_eq!(scheduler.status(second), Some(RequestStatus::Completed));
         assert_eq!(scheduler.status(third), Some(RequestStatus::Completed));
