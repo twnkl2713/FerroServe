@@ -1,6 +1,4 @@
-import pypandoc
-
-readme = r"""# FerroServe
+# FerroServe
 
 A lightweight, CPU-based LLM inference server built in Rust using Candle and Qwen2. FerroServe explores efficient model inference through quantization, KV caching, request scheduling, batched execution, and streaming generation.
 
